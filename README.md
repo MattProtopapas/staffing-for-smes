@@ -38,10 +38,10 @@ written into a single Excel workbook:
   A second figure uses mean + 1 standard deviation of arrivals, i.e. what a *busy* version
   of that slot needs.
 - **Cost of idle time** — staff-hours above requirement × fully loaded hourly wage.
-- **Cost of lost customers** — customers are assumed to leave if they would wait longer
-  than their patience (default 10 minutes). Expected walk-outs `= λ · Ec · exp(−(c·μ − λ)·patience)`,
-  or everything above `c·μ` when the slot is overloaded, × average ticket value ×
-  contribution margin.
+- **Cost of lost customers** — customers are assumed to leave after waiting longer
+  than their patience (default 10 minutes). Expected walk-outs come from the queue with
+  impatient customers (M/M/c+D), which stays valid when a slot is overloaded, × average
+  ticket value × contribution margin.
 - **Staffing curve** — the required roster is recomputed for 70 / 80 / 90 / 95 % targets,
   so the owner can see what a tighter or looser promise to customers costs per year.
 

@@ -24,8 +24,9 @@ Queueing model (M/M/c, "Erlang C"), per weekday x hour slot:
   - service level    P(wait <= T) = 1 - ErlangC * exp(-(c*mu - lambda) * T)
   - avg wait (ASA)   ErlangC / (c*mu - lambda)
   - required staff   smallest c with P(wait <= T) >= target
-  - lost customers   lambda * ErlangC * exp(-(c*mu - lambda) * patience)  (if stable)
-                     lambda - c*mu                                        (if overloaded)
+  - lost customers   lambda * P(wait offered > patience) in an M/M/c queue whose customers leave after
+                     `patience` (M/M/c+D). Leavers shorten the queue for everyone behind them, so
+                     this is far below the Erlang C tail when a slot is close to full
 """
 
 import argparse
@@ -218,15 +219,26 @@ def average_wait_sec(c: int, lam: float, mu: float) -> float | None:
 
 
 def lost_fraction(c: int, lam: float, mu: float, patience_sec: float) -> float:
-    """Share of arrivals expected to give up because they would wait longer than their patience."""
+    """Share of arrivals that give up when everyone leaves after waiting patience_sec (M/M/c+D queue).
+
+    Valid at any load, including above 100 %. The Erlang C tail must not be used here: it describes a
+    queue nobody ever leaves, which near 100 % load would count almost every customer as lost.
+    """
     if lam <= 0:
         return 0.0
     if c <= 0:
         return 1.0
-    if c * mu <= lam:
-        # Overloaded: staff can only clear c*mu customers an hour; the rest never get served.
-        return 1.0 - (c * mu) / lam
-    return erlang_c(c, lam / mu) * math.exp(-(c * mu - lam) * patience_sec / 3600)
+    a = lam / mu
+    patience = patience_sec / 3600
+    drain = c * mu - lam  # negative when overloaded
+    term = below_c = 1.0  # a^k / k! and its running sum for k = 0 .. c-1
+    for k in range(1, c):
+        term *= a / k
+        below_c += term
+    inflow = lam * term
+    waiting = inflow * (patience if abs(drain * patience) < 1e-9 else (1 - math.exp(-drain * patience)) / drain)
+    leaving = inflow * math.exp(-drain * patience) / (c * mu)
+    return leaving / (below_c + waiting + leaving)
 
 
 def required_staff(lam: float, mu: float, target: float, wait_sec: float) -> int:
@@ -399,6 +411,7 @@ def build_cost_comparison(
     roster: dict[tuple[int, int], int],
     results: list[dict],
     avg_ticket_value: float,
+    chosen_target: float,
 ) -> list[dict]:
     """Weekly and annual cost of the current roster vs. a right-sized roster at each target."""
     lost_value = avg_ticket_value * CONTRIBUTION_MARGIN_PCT
@@ -438,7 +451,7 @@ def build_cost_comparison(
             for key, s in slots.items()
         }
         label = f"Required: {round(target * 100)}% served within {TARGET_WAIT_SECONDS // 60} min"
-        if abs(target - SERVICE_LEVEL_TARGET) < 1e-9:
+        if abs(target - chosen_target) < 1e-9:
             label += " (target)"
         rows.append(scenario(label, round(target * 100), staffing))
 
@@ -482,20 +495,20 @@ def build_service_times(tickets: list[Ticket]) -> list[dict]:
     return rows
 
 
-def method_notes(avg_ticket_value: float, n_tickets: int, first: date, last: date) -> list[tuple[str, str]]:
+def method_notes(avg_ticket_value: float, n_tickets: int, first: date, last: date, target: float) -> list[tuple[str, str]]:
     return [
         ("Question", "How many staff does this business actually need in each hour of each weekday, and what does the current roster cost in idle wages and walked-out customers?"),
         ("Data", f"{n_tickets:,} validated tickets from {first} to {last}. Each ticket's timestamp is treated as a customer arrival and service_duration_sec as the time one staff member was busy with them."),
         ("Arrivals Heatmap", "Mean tickets per hour for each weekday x hour slot, averaged over every observed day of that weekday (hours with no tickets count as zero). Darker = busier."),
         ("Erlang C", "Standard M/M/c queueing formula for the probability that an arriving customer must wait, given c staff and offered load a = arrivals per hour x mean service time. Assumes Poisson arrivals, exponential service times and infinite patience; real-world results are approximate."),
         ("Offered load (Erlangs)", "Arrivals per hour x mean service time in hours. It is the average number of staff busy serving customers, so it is a hard floor on head-count: below it the queue grows without limit."),
-        ("Required Staff", f"Smallest head-count in each slot such that at least {round(SERVICE_LEVEL_TARGET * 100)}% of customers start being served within {TARGET_WAIT_SECONDS // 60} minutes of arriving, never fewer than {MIN_STAFF_WHEN_OPEN} while open."),
+        ("Required Staff", f"Smallest head-count in each slot such that at least {round(target * 100)}% of customers start being served within {TARGET_WAIT_SECONDS // 60} minutes of arriving, never fewer than {MIN_STAFF_WHEN_OPEN} while open."),
         ("required_staff_busy_day", "Same calculation using the mean arrivals plus one standard deviation across days, i.e. what a noticeably busy version of that slot needs. Use it to decide where an on-call or flexible shift is worth having."),
         ("Current Roster", "Read from data/current_roster.csv: staff_on_shift per weekday x hour. Slots missing from the file are treated as unstaffed."),
         ("Staffing Gap", "current_staff minus required_staff. Negative (red) = short-staffed, customers queue or leave. Positive (amber) = idle capacity being paid for. Zero (green) = right-sized."),
         ("Utilisation", "Offered load divided by staff on shift. Above ~85% queues build quickly; the formula is undefined at 100%+ because the queue never clears."),
         ("Service level / avg wait", "P(wait <= target) and the average wait before service (ASA) under the current roster, from the Erlang C formulas. 'never clears' means arrivals exceed what the rostered staff can serve."),
-        ("Lost customers", f"Customers are assumed to leave if they would wait longer than {PATIENCE_SECONDS // 60} minutes. Expected walk-outs per week = arrivals x P(wait > patience). When the slot is overloaded, everything above the staff's throughput is counted as lost."),
+        ("Lost customers", f"Customers are assumed to leave after waiting {PATIENCE_SECONDS // 60} minutes. Expected walk-outs per week = arrivals x P(wait would exceed patience) in a queue that impatient customers really do leave (M/M/c+D). Each one who leaves shortens the wait for those behind, so this is lower than the plain Erlang C tail."),
         ("Lost contribution", f"Lost customers x average ticket value ({avg_ticket_value:.2f}) x contribution margin ({round(CONTRIBUTION_MARGIN_PCT * 100)}%). This is the profit that walks out of the door, not the revenue."),
         ("Idle cost", f"Staff-hours above requirement x fully loaded hourly wage ({HOURLY_WAGE:.2f}). It is wages paid for capacity the demand does not use."),
         ("Total cost", "Wage cost plus lost contribution. Comparing this figure between the current roster and the required roster is the point of the exercise: cutting idle hours saves wages, adding staff at peaks recovers walk-outs."),
@@ -671,11 +684,11 @@ def main() -> None:
     slots = summarise_slots(tickets)
     results = analyze_slots(slots, roster, avg_ticket_value, args.service_level, truth)
     daily = build_daily_summary(results, avg_ticket_value)
-    costs = build_cost_comparison(slots, roster, results, avg_ticket_value)
+    costs = build_cost_comparison(slots, roster, results, avg_ticket_value, args.service_level)
     service_times = build_service_times(tickets)
     first = min(t.timestamp for t in tickets).date()
     last = max(t.timestamp for t in tickets).date()
-    notes = method_notes(avg_ticket_value, len(tickets), first, last)
+    notes = method_notes(avg_ticket_value, len(tickets), first, last, args.service_level)
 
     wb = build_workbook(input_rows, results, daily, costs, service_times, notes, truth is not None)
     os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
